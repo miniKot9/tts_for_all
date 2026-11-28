@@ -15,6 +15,7 @@
 - Работает на CPU, без видеокарты
 - Бинды для озвучки заранее записанных текстовых команд
 <img width="698" height="630" alt="image" src="https://github.com/user-attachments/assets/2b976b0d-62a4-4ec2-b142-e5a2434c5c57" />
+
 - Игровой режим с оверлеем
 - Голосовые колёса команд в игровом режиме
 <img width="697" height="632" alt="image" src="https://github.com/user-attachments/assets/151fb90d-384e-4f2a-a12e-8681be4f442e" />
