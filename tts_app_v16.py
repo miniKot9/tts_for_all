@@ -6,13 +6,23 @@ import torch
 import re
 import json
 import os
+from pathlib import Path
+from queue import Empty, SimpleQueue
 import keyboard
 import win32gui
 import win32con
 import ctypes
 import ctypes.wintypes
 import time
-import numpy as np
+from game_mode import GameMode
+from ui_theme import (
+    ACCENT, BG, CARD, DANGER, FIELD, HEADER, HOVER, LINE, MUTED, TEXT, UI_FONT, WARNING,
+    attach_scrollbar, setup_theme, style_caption,
+)
+from speech_playback import SpeechPlayback, SpeechRequest
+
+RUSSIAN_MODEL = "v5_6_ru"
+UKRAINIAN_MODEL = "v5_cis_base"
 
 # ============ ФУНКЦИЯ ДЛЯ ПРЕОБРАЗОВАНИЯ ЧИСЕЛ В ТЕКСТ ============
 def number_to_words(text):
@@ -219,12 +229,15 @@ def add_emotion_tags(text, replacements=None, language="ru"):
     
     # ===== 1. ЗАМЕНЫ ИЗ ФАЙЛА =====
     if replacements is not None:
-        text = replacements.apply(text)
+        if language == "ru":
+            parts = re.split(r"([?!]+)", text)
+            parts[::2] = [replacements.apply(part) for part in parts[::2]]
+            text = "".join(parts)
+        else:
+            text = replacements.apply(text)
     
     # ===== 2. ЗНАКИ ЭМОЦИЙ (только для русского) =====
     if language == "ru":
-        text = re.sub(r'\?+', ' вопрос ', text)
-        text = re.sub(r'!+', ' восклицаю ', text)
         text = re.sub(r'\)+', ' хе ', text)
         text = re.sub(r'\(+', ' расстройство ', text)
         text = re.sub(r'\(%', ' процент ', text)
@@ -262,7 +275,9 @@ class SettingsManager:
             "monitor_volume": 80,
             "current_tab": "main",
             # Бинды для каждого языка: {"Русский": [...], "English": [...]}
-            "bindings": {}
+            "bindings": {},
+            "game_mode": False,
+            "phrase_wheels": {}
         }
     
     def load(self):
@@ -270,6 +285,9 @@ class SettingsManager:
             if os.path.exists(self.filename):
                 with open(self.filename, 'r', encoding='utf-8') as f:
                     settings = json.load(f)
+                    old_model = settings.pop("russian_model", None)
+                    if old_model in (None, "v3_1_ru") and settings.get("language") == "Русский" and settings.get("voice") == "kseniya (женский)":
+                        settings["voice"] = "xenia (женский)"
                     for key, value in self.default_settings.items():
                         if key not in settings:
                             settings[key] = value
@@ -296,9 +314,10 @@ class TTS_Engine:
     LANGUAGES = {
         "Русский": {
             "code": "ru",
-            "speaker_model": "v3_1_ru",
+            "speaker_model": RUSSIAN_MODEL,
             "voices": {
-                "kseniya (женский)": "xenia",
+                "kseniya (женский)": "kseniya",
+                "xenia (женский)": "xenia",
                 "baya (женский)": "baya",
                 "aidar (мужской)": "aidar",
                 "eugene (мужской)": "eugene",
@@ -352,88 +371,67 @@ class TTS_Engine:
         },
         "Українська": {
             "code": "ua",
-            "speaker_model": "v3_ua",
+            "speaker_model": UKRAINIAN_MODEL,
             "voices": {
-                "ua_0 (женский)": "ua_0",
-                "ua_1 (мужской)": "ua_1",
-                "ua_2 (женский)": "ua_2",
-                "ua_3 (мужской)": "ua_3",
-                "ua_4 (женский)": "ua_4",
+                "Ігор": "ukr_igor",
+                "Роман": "ukr_roman",
             }
         },
     }
     
     def __init__(self):
-        self.models = {}              # кэш моделей по коду языка
+        self.models = {}              # кэш по идентификатору модели
         self.sample_rate = 48000
         self.current_language_display = "Русский"
         self.current_speaker = "xenia"
-        self.available_speakers = []
-        self._lock = threading.Lock()  # защита от одновременной загрузки
     
     def get_language_code(self, display_name):
         """Возвращает код языка по отображаемому имени"""
         return self.LANGUAGES.get(display_name, {}).get("code", "ru")
     
+    def get_model_id(self, display_name):
+        return self.LANGUAGES[display_name]["speaker_model"]
+
     def get_voices(self, display_name):
         """Возвращает словарь голосов для языка"""
         return self.LANGUAGES.get(display_name, {}).get("voices", {})
     
-    def is_loaded(self, language_code):
-        """Проверяет, загружена ли модель для языка"""
-        return language_code in self.models
+    def is_loaded(self, model_id):
+        return model_id in self.models
     
-    def load_model(self, language_display="Русский", progress_callback=None):
+    def load_model(self, language_display="Русский", *, model_id=None):
         """Загружает модель для указанного языка (с кэшированием)"""
         lang_info = self.LANGUAGES.get(language_display)
         if not lang_info:
             raise ValueError(f"Неизвестный язык: {language_display}")
         
-        lang_code = lang_info["code"]
-        
-        # Если модель уже загружена — просто переключаемся
-        if lang_code in self.models:
-            self.current_language_display = language_display
-            self.available_speakers = list(lang_info["voices"].values())
-            if progress_callback:
-                progress_callback(f"✓ Модель {language_display} уже загружена")
+        model_id = model_id or lang_info["speaker_model"]
+        if self.is_loaded(model_id):
             return
-        
-        if progress_callback:
-            progress_callback(f"Загрузка модели {language_display}...")
-        
-        try:
-            model, example_text = torch.hub.load(
+        if model_id in (RUSSIAN_MODEL, UKRAINIAN_MODEL):
+            package = Path(__file__).resolve().with_name(f"{model_id}.pt")
+            model = torch.package.PackageImporter(package).load_pickle("tts_models", "model")
+        else:
+            model, _ = torch.hub.load(
                 repo_or_dir='snakers4/silero-models',
                 model='silero_tts',
-                language=lang_code,
-                speaker=lang_info["speaker_model"]
+                language=lang_info["code"],
+                speaker=model_id
             )
-            model.to(torch.device('cpu'))
-            
-            with self._lock:
-                self.models[lang_code] = model
-                self.current_language_display = language_display
-                self.available_speakers = list(lang_info["voices"].values())
-            
-            if progress_callback:
-                progress_callback(f"✓ Модель {language_display} загружена")
-        except Exception as ex:
-            if progress_callback:
-                progress_callback(f"Ошибка загрузки {language_display}: {ex}")
-            raise
+        model.to(torch.device('cpu'))
+        self.models[model_id] = model
     
-    def synthesize(self, text, speaker=None, language_display=None):
+    def synthesize(self, text, speaker=None, language_display=None, *, model_id=None):
         """Синтез речи на указанном языке"""
         if language_display is None:
             language_display = self.current_language_display
         
-        lang_code = self.get_language_code(language_display)
+        model_id = model_id or self.get_model_id(language_display)
         
-        if lang_code not in self.models:
-            raise RuntimeError(f"Модель {language_display} не загружена")
+        if not self.is_loaded(model_id):
+            raise RuntimeError(f"Модель {model_id} не загружена")
         
-        model = self.models[lang_code]
+        model = self.models[model_id]
         
         if speaker is None:
             speaker = self.current_speaker
@@ -446,10 +444,12 @@ class TTS_Engine:
             speaker = fallback
         
         with torch.no_grad():
+            options = {"lang": "ukr"} if model_id == UKRAINIAN_MODEL else {}
             audio = model.apply_tts(
                 text=text,
                 speaker=speaker,
-                sample_rate=self.sample_rate
+                sample_rate=self.sample_rate,
+                **options,
             )
         return audio.numpy()
 
@@ -459,13 +459,15 @@ class TTS_App:
     
     def __init__(self, root):
         self.root = root
-        self.root.title("TTS для Discord (Silero, мультиязычный)")
-        self.root.geometry("700x780")
-        self.root.configure(bg="#2b2b2b")
+        self.root.title("Silero TTS")
+        self.root.geometry("740x620")
+        self.root.minsize(630, 470)
+        self.root.configure(bg=BG)
         
         self.previous_window = None
         self.opened_by_hotkey = False
         self.lang_loading = False  # флаг, что сейчас идёт загрузка модели
+        self._model_results = SimpleQueue()
         
         self.settings_manager = SettingsManager()
         self.settings = self.settings_manager.load()
@@ -473,7 +475,8 @@ class TTS_App:
             self.root.geometry(self.settings["window_geometry"])
         
         self.engine = TTS_Engine()
-        self.is_playing = False
+        self._speech_requests = set()
+        self._binding_hotkeys = []
         self.audio_devices = self._get_audio_devices()
         
         # Загрузка правил замены (для русского)
@@ -485,22 +488,29 @@ class TTS_App:
         self._build_ui()
         self._apply_saved_settings()
         
+        self.playback = SpeechPlayback(self._synthesize_speech, self.engine.sample_rate)
+        self._playback_timer = self.root.after(25, self._poll_playback)
         self._setup_global_hotkey()
+        self.game_mode = GameMode(self)
+        self.game_mode.track_text_editor(self.text_entry)
         
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
         
-        # Загружаем модель для сохранённого языка
-        saved_lang = self.settings.get("language", "Русский")
-        threading.Thread(target=self._load_model_async, args=(saved_lang,), daemon=True).start()
+        self._load_selected_model()
     
     def _setup_global_hotkey(self):
         try:
-            keyboard.add_hotkey('ctrl+enter',
-                              lambda: self.root.after(0, self._show_and_focus))
-            print("✓ Глобальная горячая клавиша Ctrl+Enter активна")
-        except Exception as e:
-            print(f"Не удалось установить глобальную горячую клавишу: {e}")
-    
+            keyboard.add_hotkey('ctrl+enter', lambda: self.root.after(0, self._open_quick_input))
+        except Exception as exc:
+            print(f"Не удалось установить глобальную горячую клавишу: {exc}")
+
+    def _open_quick_input(self):
+        if self.game_mode.enabled:
+            if not self.game_mode.input.available:
+                self.game_mode.open_chat()
+        else:
+            self._show_and_focus()
+
     def _force_foreground(self, hwnd):
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
@@ -528,6 +538,8 @@ class TTS_App:
             user32.SetFocus(hwnd)
     
     def _show_and_focus(self):
+        if self.settings.get("current_tab") != "main":
+            self._switch_tab("main")
         self.previous_window = win32gui.GetForegroundWindow()
         self.opened_by_hotkey = True
         self.root.update_idletasks()
@@ -560,435 +572,183 @@ class TTS_App:
     
     
     def _build_ui(self):
-        style = ttk.Style()
-        style.theme_use('clam')
-        style.configure('TLabel', background='#2b2b2b', foreground='white', font=('Segoe UI', 10))
-        style.configure('TButton', font=('Segoe UI', 10))
-        style.configure('TCombobox', font=('Segoe UI', 10))
-        style.configure('TCheckbutton', background='#2b2b2b', foreground='white', font=('Segoe UI', 10))
-        
-        # ============================================================
-        # ===== ШАПКА С ЗАГОЛОВКОМ И ВКЛАДКАМИ =====
-        # ============================================================
-        header = tk.Frame(self.root, bg="#1a1a1a", height=50)
-        header.pack(fill=tk.X, side=tk.TOP)
-        header.pack_propagate(False)
-        
-        # Заголовок слева
-        tk.Label(
-            header, text="🎙️ TTS",
-            bg="#1a1a1a", fg="#4fc3f7",
-            font=('Segoe UI', 13, 'bold'),
-            padx=15
-        ).pack(side=tk.LEFT, fill=tk.Y)
-        
-        # Контейнер для вкладок справа
-        tabs_frame = tk.Frame(header, bg="#1a1a1a")
-        tabs_frame.pack(side=tk.RIGHT, fill=tk.Y)
-        
-        # Вкладка «Основная»
-        self.btn_tab_main = tk.Button(
-            tabs_frame, text="📝 Основная",
-            bg="#222222", fg="#888888",
-            font=('Segoe UI', 10, 'bold'),
-            relief=tk.FLAT, bd=0,
-            padx=20, pady=0,
-            cursor='hand2',
-            activebackground="#2b2b2b",
-            activeforeground="#ffffff",
-            command=lambda: self._switch_tab("main")
-        )
-        self.btn_tab_main.pack(side=tk.LEFT, fill=tk.Y)
-        
-        # Вкладка «Бинды»
-        self.btn_tab_bindings = tk.Button(
-            tabs_frame, text="🎯 Бинды",
-            bg="#222222", fg="#888888",
-            font=('Segoe UI', 10, 'bold'),
-            relief=tk.FLAT, bd=0,
-            padx=20, pady=0,
-            cursor='hand2',
-            activebackground="#2b2b2b",
-            activeforeground="#ffffff",
-            command=lambda: self._switch_tab("bindings")
-        )
-        self.btn_tab_bindings.pack(side=tk.LEFT, fill=tk.Y)
-        
-        # Вкладка «Настройки»
-        self.btn_tab_settings = tk.Button(
-            tabs_frame, text="⚙️ Настройки",
-            bg="#222222", fg="#888888",
-            font=('Segoe UI', 10, 'bold'),
-            relief=tk.FLAT, bd=0,
-            padx=20, pady=0,
-            cursor='hand2',
-            activebackground="#2b2b2b",
-            activeforeground="#ffffff",
-            command=lambda: self._switch_tab("settings")
-        )
-        self.btn_tab_settings.pack(side=tk.LEFT, fill=tk.Y)
-        
-        # ============================================================
-        # ===== КОНТЕНТ (сюда пакуются страницы вкладок) =====
-        # ============================================================
-        self.content = tk.Frame(self.root, bg="#2b2b2b")
+        setup_theme(self.root)
+        self.root.after_idle(lambda: style_caption(self.root))
+        header = tk.Frame(self.root, bg=HEADER, padx=22, pady=11)
+        header.pack(fill=tk.X)
+        tk.Label(header, text="Silero TTS", bg=HEADER, fg=ACCENT,
+                 font=(UI_FONT, 14, "bold")).pack(side=tk.LEFT, padx=(0, 22))
+        self.tabs = {}
+        for key, title in (("main", "Основная"), ("bindings", "Бинды"),
+                           ("wheels", "Колёса"), ("settings", "Настройки")):
+            button = tk.Button(header, text=title, bg=HEADER, fg=MUTED, bd=0, relief="flat",
+                               activebackground=HOVER, activeforeground=TEXT, highlightthickness=1,
+                               highlightbackground=HEADER, highlightcolor=ACCENT, padx=12, pady=6,
+                               cursor="hand2", font=(UI_FONT, 10), command=lambda name=key: self._switch_tab(name))
+            button.pack(side=tk.LEFT, padx=(0, 3))
+            self.tabs[key] = button
+        tk.Frame(self.root, bg=LINE, height=1).pack(fill=tk.X)
+
+        footer = tk.Frame(self.root, bg=HEADER, padx=22, pady=7)
+        footer.pack(side=tk.BOTTOM, fill=tk.X)
+        self.status_label = tk.Label(footer, text="Загрузка модели…", bg=HEADER, fg=WARNING, anchor="w", font=(UI_FONT, 10))
+        self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.progress = ttk.Progressbar(footer, mode="indeterminate", length=105)
+        self.progress.pack(side=tk.RIGHT, padx=(12, 0))
+        self.progress.start()
+
+        self.content = ttk.Frame(self.root, padding=(22, 16))
         self.content.pack(fill=tk.BOTH, expand=True)
-        
-        # ============================================================
-        # ===== СТРАНИЦА 1: ОСНОВНАЯ =====
-        # ============================================================
-        self.page_main = tk.Frame(self.content, bg="#2b2b2b", padx=20, pady=15)
-        
-        text_frame = tk.Frame(self.page_main, bg="#2b2b2b")
-        text_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
-        
-        tk.Label(text_frame, text="✏️ Текст (Enter — озвучить):",
-                 bg="#2b2b2b", fg="white", font=('Segoe UI', 10), anchor='w').pack(fill=tk.X, pady=(0, 4))
-        
-        self.text_entry = tk.Text(
-            text_frame, height=8,
-            bg="#1e1e1e", fg="white",
-            insertbackground="white", font=('Segoe UI', 11),
-            relief=tk.FLAT, padx=8, pady=8,
-            wrap=tk.WORD
-        )
+        self.pages = {name: ttk.Frame(self.content) for name in self.tabs}
+        self.page_main = self.pages["main"]
+        self.page_bindings = self.pages["bindings"]
+        self.page_wheels = self.pages["wheels"]
+        self.page_settings = self.pages["settings"]
+        self._build_main_page()
+        self._build_settings_page()
+        self._build_bindings_page()
+        self._switch_tab(self.settings.get("current_tab", "main"))
+        self._toggle_monitor_fields()
+        self.root.bind('<Escape>', self._on_escape)
+
+    def _build_main_page(self):
+        page = self.page_main
+        top = ttk.Frame(page)
+        top.pack(fill=tk.X, pady=(0, 12))
+        ttk.Label(top, text="Озвучивание", style="Title.TLabel").pack(side=tk.LEFT)
+        self.game_button = ttk.Button(top, text="Игровой режим", command=lambda: self.game_mode.toggle())
+        self.game_button.pack(side=tk.RIGHT)
+
+        card = ttk.Frame(page, style="Card.TFrame", padding=13)
+        card.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(card, text="Текст", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 7))
+        self.text_entry = tk.Text(card, height=6, bg=FIELD, fg=TEXT, insertbackground=ACCENT,
+                                  selectbackground=HOVER, selectforeground=TEXT, font=(UI_FONT, 13),
+                                  relief="flat", padx=12, pady=10, wrap="word", highlightthickness=1,
+                                  highlightbackground=LINE, highlightcolor=ACCENT, undo=True)
         self.text_entry.pack(fill=tk.BOTH, expand=True)
         self.text_entry.bind('<Return>', self._on_enter)
-        self.text_entry.bind('<Key>', self._handle_hotkeys)
-        
-        # Кнопки основной страницы
-        btn_frame = tk.Frame(self.page_main, bg="#2b2b2b")
-        btn_frame.pack(fill=tk.X, pady=(10, 0))
-        
-        self.speak_btn = tk.Button(
-            btn_frame, text="🔊 Озвучить",
-            bg="#4fc3f7", fg="black",
-            font=('Segoe UI', 11, 'bold'),
-            relief=tk.FLAT, bd=0,
-            padx=20, pady=10,
-            cursor='hand2',
-            width=13, height=1,
-            activebackground="#3ab0d6",
-            command=self._speak
-        )
-        self.speak_btn.pack(side=tk.LEFT, padx=(0, 6))
-        
-        self.stop_btn = tk.Button(
-            btn_frame, text="⏹ Стоп",
-            bg="#ef5350", fg="white",
-            font=('Segoe UI', 11, 'bold'),
-            relief=tk.FLAT, bd=0,
-            padx=20, pady=10,
-            cursor='hand2',
-            width=10, height=1,
-            activebackground="#c62828",
-            command=self._stop
-        )
-        self.stop_btn.pack(side=tk.LEFT, padx=6)
-        
-        tk.Button(
-            btn_frame, text="🔄 Правила",
-            bg="#444444", fg="white",
-            font=('Segoe UI', 10),
-            relief=tk.FLAT, bd=0,
-            padx=20, pady=10,
-            cursor='hand2',
-            width=12, height=1,
-            activebackground="#555555",
-            command=self._reload_replacements
-        ).pack(side=tk.LEFT, padx=6)
-        
-        self.bindings_toggle_btn = tk.Button(
-            btn_frame, text="🎯 Бинды: ВКЛ",
-            bg="#51cf66", fg="black",
-            font=('Segoe UI', 10, 'bold'),
-            relief=tk.FLAT, bd=0,
-            padx=20, pady=10,
-            cursor='hand2',
-            width=16, height=1,
-            activebackground="#40a854",
-            command=self._toggle_bindings
-        )
-        self.bindings_toggle_btn.pack(side=tk.LEFT, padx=6)
-        
-        tk.Label(
-            self.page_main,
-            text="💡 В Discord выберите «VB-Audio Virtual Cable» как устройство ввода",
-            bg="#2b2b2b", fg="#888",
-            font=('Segoe UI', 9), anchor='w'
-        ).pack(fill=tk.X, pady=(10, 0))
-        
-        tk.Label(
-            self.page_main,
-            text="⌨️ Ctrl+Enter — открыть | Enter — озвучить | Esc — свернуть",
-            bg="#2b2b2b", fg="#666",
-            font=('Segoe UI', 8), anchor='w'
-        ).pack(fill=tk.X, pady=(2, 0))
-        
-        # ============================================================
-        # ===== СТРАНИЦА 2: НАСТРОЙКИ =====
-        # ============================================================
-        self.page_settings = tk.Frame(self.content, bg="#2b2b2b", padx=20, pady=15)
-        
-        # ===== ЯЗЫК =====
-        tk.Label(self.page_settings, text="🌍 Язык:",
-                 bg="#2b2b2b", fg="white", font=('Segoe UI', 10), anchor='w').pack(fill=tk.X, pady=(0, 3))
-        
+
+        actions = ttk.Frame(page)
+        actions.pack(fill=tk.X, pady=(12, 10))
+        self.speak_btn = ttk.Button(actions, text="Озвучить", style="Accent.TButton", command=self._speak)
+        self.speak_btn.pack(side=tk.LEFT)
+        self.stop_btn = ttk.Button(actions, text="Остановить", command=self._stop)
+        self.stop_btn.pack(side=tk.LEFT, padx=7)
+        self.bindings_toggle_btn = ttk.Button(actions, command=self._toggle_bindings)
+        self.bindings_toggle_btn.pack(side=tk.RIGHT)
+
+        self.quick_hint = ttk.Label(page, style="Muted.TLabel")
+        self.quick_hint.pack(anchor="w")
+
+    def _build_settings_page(self):
+        page = self.page_settings
+        toolbar = ttk.Frame(page)
+        toolbar.pack(fill=tk.X, pady=(0, 12))
+        ttk.Label(toolbar, text="Настройки", style="Title.TLabel").pack(side=tk.LEFT)
+        ttk.Button(toolbar, text="Обновить правила", command=self._reload_replacements).pack(side=tk.RIGHT)
+        ttk.Button(toolbar, text="Открыть файл правил", command=self._open_replacements).pack(side=tk.RIGHT, padx=7)
+        voice = ttk.Frame(page, style="Card.TFrame", padding=(13, 10))
+        voice.pack(fill=tk.X, pady=(0, 10))
+        voice.columnconfigure((0, 1, 2), weight=1, uniform="voice")
+        ttk.Label(voice, text="Синтез речи", style="CardTitle.TLabel").grid(row=0, columnspan=3, sticky="w", pady=(0, 7))
         self.language_var = tk.StringVar()
-        language_names = list(self.engine.LANGUAGES.keys())
-        self.language_combo = ttk.Combobox(
-            self.page_settings,
-            textvariable=self.language_var,
-            values=language_names,
-            state='readonly'
-        )
-        self.language_combo.pack(fill=tk.X, pady=(0, 12))
-        self.language_combo.bind('<<ComboboxSelected>>', self._on_language_change)
-        
-        # ===== ГОЛОС =====
-        tk.Label(self.page_settings, text="🎤 Голос:",
-                 bg="#2b2b2b", fg="white", font=('Segoe UI', 10), anchor='w').pack(fill=tk.X, pady=(0, 3))
-        
         self.voice_var = tk.StringVar()
-        self.voice_combo = ttk.Combobox(
-            self.page_settings,
-            textvariable=self.voice_var,
-            values=[], state='readonly'
-        )
-        self.voice_combo.pack(fill=tk.X, pady=(0, 12))
-        self.voice_combo.bind('<<ComboboxSelected>>', self._on_voice_change)
-        
-        # ===== АУДИОВЫХОД =====
-        tk.Label(self.page_settings, text="🔊 Аудиовыход (VB-Cable для Discord):",
-                 bg="#2b2b2b", fg="white", font=('Segoe UI', 10), anchor='w').pack(fill=tk.X, pady=(0, 3))
-        
+        self.language_combo = self._setting_combo(voice, "Язык", self.language_var, list(self.engine.LANGUAGES),
+                                                   self._on_language_change, 1, 0, (0, 6))
+        self.model_var = tk.StringVar()
+        ttk.Label(voice, text="Модель Silero", style="CardMuted.TLabel").grid(row=1, column=1, sticky="w", padx=6)
+        ttk.Label(voice, textvariable=self.model_var, style="Card.TLabel").grid(row=2, column=1, sticky="w", padx=6)
+        self.voice_combo = self._setting_combo(voice, "Голос", self.voice_var, [], self._on_voice_change, 1, 2, (6, 0))
+
+        audio = ttk.Frame(page, style="Card.TFrame", padding=(13, 10))
+        audio.pack(fill=tk.X)
+        audio.columnconfigure(0, weight=1)
+        ttk.Label(audio, text="Маршрутизация звука", style="CardTitle.TLabel").grid(row=0, sticky="w", pady=(0, 7))
         self.device_var = tk.StringVar()
-        device_names = [f"{i}: {name}" for i, name in self.audio_devices]
-        self.device_combo = ttk.Combobox(
-            self.page_settings,
-            textvariable=self.device_var,
-            values=device_names, state='readonly'
-        )
-        self.device_combo.pack(fill=tk.X, pady=(0, 12))
-        self.device_combo.bind('<<ComboboxSelected>>', self._on_device_change)
-        
-        for i, (idx, name) in enumerate(self.audio_devices):
+        names = [f"{index}: {name}" for index, name in self.audio_devices]
+        self.device_combo = self._setting_combo(audio, "Основной выход", self.device_var, names, self._on_device_change, 1, 0)
+        for position, (_, name) in enumerate(self.audio_devices):
             if 'cable' in name.lower() or 'vb' in name.lower():
-                self.device_combo.current(i)
+                self.device_combo.current(position)
                 break
         else:
-            if device_names:
+            if names:
                 self.device_combo.current(0)
-        
-        # ===== РАЗДЕЛИТЕЛЬ =====
-        sep_frame = tk.Frame(self.page_settings, bg="#2b2b2b")
-        sep_frame.pack(fill=tk.X, pady=(5, 10))
-        tk.Label(sep_frame, text="🎧 ПРОСЛУШИВАНИЕ",
-                 bg="#2b2b2b", fg="#4fc3f7",
-                 font=('Segoe UI', 10, 'bold')).pack(side=tk.LEFT)
-        tk.Frame(sep_frame, bg="#444444", height=1).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(10, 0), pady=8)
-        
-        # ===== ЧЕКБОКС ПРОСЛУШИВАНИЯ =====
+
         self.monitor_enabled_var = tk.BooleanVar(value=self.settings.get("monitor_enabled", False))
-        self.monitor_checkbox = tk.Checkbutton(
-            self.page_settings,
-            text="Включить прослушивание в динамиках",
-            variable=self.monitor_enabled_var,
-            bg="#2b2b2b", fg="white",
-            selectcolor="#1e1e1e",
-            activebackground="#2b2b2b", activeforeground="white",
-            font=('Segoe UI', 10),
-            cursor='hand2',
-            command=self._on_monitor_toggle
-        )
-        self.monitor_checkbox.pack(anchor='w', pady=(0, 10))
-        
-        # ===== КОНТЕЙНЕР ДЛЯ ДОП. ПОЛЕЙ (появляются при включении) =====
-        self.monitor_details = tk.Frame(self.page_settings, bg="#2b2b2b")
-        
-        tk.Label(self.monitor_details, text="🎧 Устройство прослушивания:",
-                 bg="#2b2b2b", fg="#ccc", font=('Segoe UI', 10), anchor='w').pack(fill=tk.X, pady=(0, 3))
-        
+        self.monitor_checkbox = ttk.Checkbutton(audio, text="Слышать озвучивание в наушниках или динамиках",
+                                                 style="Card.TCheckbutton", variable=self.monitor_enabled_var,
+                                                 command=self._on_monitor_toggle)
+        self.monitor_checkbox.grid(row=3, sticky="w", pady=(9, 0))
+        self.monitor_details = ttk.Frame(audio, style="Card.TFrame")
+        self.monitor_details.grid(row=4, sticky="ew", pady=(7, 0))
+        self.monitor_details.columnconfigure(0, weight=1)
+        self.monitor_details.columnconfigure(1, weight=1)
         self.monitor_device_var = tk.StringVar()
-        self.monitor_device_combo = ttk.Combobox(
-            self.monitor_details,
-            textvariable=self.monitor_device_var,
-            values=device_names, state='readonly'
-        )
-        self.monitor_device_combo.pack(fill=tk.X, pady=(0, 10))
-        self.monitor_device_combo.bind('<<ComboboxSelected>>', self._on_monitor_device_change)
-        
-        # Громкость прослушивания
-        vol_frame = tk.Frame(self.monitor_details, bg="#2b2b2b")
-        vol_frame.pack(fill=tk.X, pady=(0, 5))
-        
-        tk.Label(vol_frame, text="Громкость:",
-                 bg="#2b2b2b", fg="#ccc", font=('Segoe UI', 10)).pack(side=tk.LEFT)
-        
-        self.monitor_volume_value_label = tk.Label(
-            vol_frame, text=str(self.settings.get("monitor_volume", 80)),
-            bg="#2b2b2b", fg="#4fc3f7", font=('Segoe UI', 10, 'bold'),
-            width=4
-        )
-        self.monitor_volume_value_label.pack(side=tk.RIGHT)
-        
-        self.monitor_volume_var = tk.IntVar(value=self.settings.get("monitor_volume", 80))
-        self.monitor_volume_slider = tk.Scale(
-            self.monitor_details,
-            from_=0, to=100,
-            orient=tk.HORIZONTAL,
-            variable=self.monitor_volume_var,
-            bg="#2b2b2b", fg="white",
-            troughcolor="#1e1e1e",
-            activebackground="#4fc3f7",
-            highlightthickness=0,
-            showvalue=False,
-            sliderrelief=tk.FLAT,
-            length=300,
-            command=self._on_monitor_volume_change
-        )
-        self.monitor_volume_slider.pack(fill=tk.X)
-        
-        tk.Label(
-            self.monitor_details,
-            text="💡 Включите, чтобы слышать TTS в динамиках. Discord всё равно получит звук через кабель.",
-            bg="#2b2b2b", fg="#666",
-            font=('Segoe UI', 8),
-            anchor='w', wraplength=600, justify='left'
-        ).pack(fill=tk.X, pady=(5, 0))
-        
-        # ============================================================
-        # ===== СТРАНИЦА 3: БИНДЫ =====
-        # ============================================================
-        self.page_bindings = tk.Frame(self.content, bg="#2b2b2b", padx=20, pady=15)
-        
-        # Заголовок
-        title_frame = tk.Frame(self.page_bindings, bg="#2b2b2b")
-        title_frame.pack(fill=tk.X, pady=(0, 10))
-        
-        tk.Label(title_frame, text="🎯 БИНДЫ НА ФРАЗЫ",
-                 bg="#2b2b2b", fg="#4fc3f7",
-                 font=('Segoe UI', 12, 'bold')).pack(side=tk.LEFT)
-        
-        # Инфо о текущем языке
-        self.bindings_lang_label = tk.Label(
-            title_frame,
-            text=f"Язык: {self.language_var.get() if hasattr(self, 'language_var') else 'Русский'}",
-            bg="#2b2b2b", fg="#888",
-            font=('Segoe UI', 9)
-        )
+        self.monitor_device_combo = self._setting_combo(self.monitor_details, "Выход для прослушивания",
+                                                         self.monitor_device_var, names,
+                                                         self._on_monitor_device_change, 0, 0, (0, 12))
+        monitor_volume = self.settings.get("monitor_volume", 80)
+        self.monitor_volume_var = tk.IntVar(value=monitor_volume)
+        self.monitor_volume_value_label = ttk.Label(self.monitor_details, text=f"Громкость · {monitor_volume}%",
+                                                     style="CardMuted.TLabel")
+        self.monitor_volume_value_label.grid(row=0, column=1, sticky="w", pady=(0, 4))
+        self.monitor_volume_slider = ttk.Scale(self.monitor_details, from_=0, to=100, variable=self.monitor_volume_var,
+                                               orient=tk.HORIZONTAL, command=self._on_monitor_volume_change)
+        self.monitor_volume_slider.grid(row=1, column=1, sticky="ew")
+        ttk.Label(page, text="Для Discord выбери виртуальный кабель как устройство ввода.",
+                  style="Muted.TLabel", wraplength=580).pack(anchor="w", pady=(10, 0))
+
+    @staticmethod
+    def _setting_combo(parent, label, variable, values, on_change, row, column, padding=0):
+        ttk.Label(parent, text=label, style="CardMuted.TLabel").grid(row=row, column=column, sticky="w",
+                                                                    padx=padding, pady=(0, 4))
+        combo = ttk.Combobox(parent, textvariable=variable, values=values, state="readonly", width=1)
+        combo.grid(row=row + 1, column=column, sticky="ew", padx=padding)
+        combo.bind('<<ComboboxSelected>>', on_change)
+        return combo
+
+    def _build_bindings_page(self):
+        page = self.page_bindings
+        top = ttk.Frame(page)
+        top.pack(fill=tk.X, pady=(0, 12))
+        ttk.Label(top, text="Бинды на фразы", style="Title.TLabel").pack(side=tk.LEFT)
+        self.bindings_lang_label = ttk.Label(top, style="Muted.TLabel")
         self.bindings_lang_label.pack(side=tk.RIGHT)
-        
-        # ===== КОНТЕЙНЕР СО СКРОЛЛОМ ДЛЯ СПИСКА БИНДОВ =====
-        # Внешний контейнер с прокруткой
-        list_outer = tk.Frame(self.page_bindings, bg="#2b2b2b")
-        list_outer.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
-        
-        # Canvas + Scrollbar для скролла
-        self.bindings_canvas = tk.Canvas(
-            list_outer, bg="#2b2b2b",
-            highlightthickness=0, bd=0
-        )
-        bindings_scrollbar = tk.Scrollbar(
-            list_outer, orient="vertical",
-            command=self.bindings_canvas.yview,
-            bg="#444444", troughcolor="#1e1e1e",
-            activebackground="#4fc3f7", relief=tk.FLAT, bd=0
-        )
-        
-        self.bindings_container = tk.Frame(
-            self.bindings_canvas, bg="#2b2b2b"
-        )
-        
-        self.bindings_container.bind(
-            "<Configure>",
-            lambda e: self.bindings_canvas.configure(
-                scrollregion=self.bindings_canvas.bbox("all")
-            )
-        )
-        
-        self.bindings_canvas_window = self.bindings_canvas.create_window(
-            (0, 0), window=self.bindings_container, anchor="nw"
-        )
-        
-        # Растягиваем внутренний фрейм по ширине canvas
-        self.bindings_canvas.bind(
-            "<Configure>",
-            lambda e: self.bindings_canvas.itemconfig(
-                self.bindings_canvas_window, width=e.width
-            )
-        )
-        
-        self.bindings_canvas.configure(yscrollcommand=bindings_scrollbar.set)
-        self.bindings_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        bindings_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        
-        # Прокрутка колёсиком мыши
-        def _on_mousewheel(event):
-            self.bindings_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-        
-        def _bind_mousewheel(event):
-            self.bindings_canvas.bind_all("<MouseWheel>", _on_mousewheel)
-        
-        def _unbind_mousewheel(event):
-            self.bindings_canvas.unbind_all("<MouseWheel>")
-        
-        self.bindings_canvas.bind("<Enter>", _bind_mousewheel)
-        self.bindings_canvas.bind("<Leave>", _unbind_mousewheel)
-        
-        # ===== КНОПКА ДОБАВИТЬ БИНД (ВНИЗУ) =====
-        add_btn_frame = tk.Frame(self.page_bindings, bg="#2b2b2b")
-        add_btn_frame.pack(fill=tk.X, pady=(0, 5))
-        
-        tk.Button(
-            add_btn_frame, text="+ Добавить бинд",
-            bg="#51cf66", fg="black",
-            font=('Segoe UI', 11, 'bold'),
-            relief=tk.FLAT, bd=0,
-            padx=20, pady=10,
-            cursor='hand2',
-            activebackground="#40a854",
-            command=self._add_binding_inline
-        ).pack(side=tk.LEFT)
-        
-        tk.Label(
-            add_btn_frame,
-            text="💡 Нажми клавишу в игре — фраза озвучится автоматически",
-            bg="#2b2b2b", fg="#666",
-            font=('Segoe UI', 9)
-        ).pack(side=tk.LEFT, padx=(15, 0))
-        
-        # ============================================================
-        # ===== СТАТУС-БАР ВНИЗУ =====
-        # ============================================================
-        status_frame = tk.Frame(self.root, bg="#1a1a1a", height=28)
-        status_frame.pack(fill=tk.X, side=tk.BOTTOM)
-        status_frame.pack_propagate(False)
-        
-        self.status_label = tk.Label(
-            status_frame, text="Загрузка...",
-            bg="#1a1a1a", fg="#f0c040",
-            font=('Segoe UI', 9),
-            anchor='w', padx=15
-        )
-        self.status_label.pack(side=tk.LEFT, fill=tk.Y)
-        
-        self.progress = ttk.Progressbar(
-            status_frame, mode='indeterminate', length=200
-        )
-        self.progress.pack(side=tk.RIGHT, padx=10, pady=4)
-        self.progress.start()
-        
-        # Применяем сохранённую вкладку
-        saved_tab = self.settings.get("current_tab", "main")
-        self._switch_tab(saved_tab)
-        
-        # Обновляем состояние полей прослушивания
-        self._toggle_monitor_fields()
-        
-        # Привязка Escape
-        self.root.bind_all('<Escape>', self._on_escape)
-        
+
+        outer = ttk.Frame(page, style="Card.TFrame", padding=10)
+        outer.pack(fill=tk.BOTH, expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(0, weight=1)
+        self.bindings_canvas = tk.Canvas(outer, bg=CARD, highlightthickness=0, bd=0)
+        scrollbar = ttk.Scrollbar(outer, orient="vertical", command=self.bindings_canvas.yview)
+        self.bindings_container = ttk.Frame(self.bindings_canvas, style="Card.TFrame")
+        self.bindings_canvas_window = self.bindings_canvas.create_window((0, 0), window=self.bindings_container, anchor="nw")
+        self.bindings_container.bind("<Configure>", lambda event: self.bindings_canvas.configure(
+            scrollregion=self.bindings_canvas.bbox("all")))
+        self.bindings_canvas.bind("<Configure>", lambda event: self.bindings_canvas.itemconfigure(
+            self.bindings_canvas_window, width=event.width))
+        self.bindings_canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        attach_scrollbar(self.bindings_canvas, scrollbar)
+        self.root.bind("<MouseWheel>", self._scroll_bindings, add=True)
+        ttk.Button(page, text="Добавить бинд", style="Accent.TButton", command=self._add_binding_inline).pack(anchor="w", pady=(12, 0))
+
+    def _scroll_bindings(self, event):
+        if self.settings.get("current_tab") == "bindings":
+            self.bindings_canvas.yview_scroll(int(-event.delta / 120), "units")
+            return "break"
+
+
+    def _open_replacements(self):
+        is_english = self.engine.get_language_code(self.language_var.get()) == "en"
+        rules = self.replacements_en if is_english else self.replacements
+        try:
+            os.startfile(os.path.abspath(rules.filename))
+        except OSError as exc:
+            messagebox.showerror("Правила замен", f"Не удалось открыть {rules.filename}.\n{exc}", parent=self.root)
+
     def _reload_replacements(self):
         """Перезагружает правила замены"""
         self.replacements.load()
@@ -1017,176 +777,43 @@ class TTS_App:
         self.settings_manager.save(self.settings)
     
     def _register_bindings(self):
-        """Регистрирует все хоткеи для биндов текущего языка"""
-        try:
-            keyboard.unhook_all_hotkeys()
-        except:
-            pass
-        
-        # Заново регистрируем Ctrl+Enter
-        try:
-            keyboard.add_hotkey('ctrl+enter',
-                                lambda: self.root.after(0, self._show_and_focus))
-        except Exception as e:
-            print(f"Ошибка регистрации Ctrl+Enter: {e}")
-        
-        # ===== НОВОЕ: проверка, включены ли бинды =====
+        for hotkey in self._binding_hotkeys:
+            keyboard.remove_hotkey(hotkey)
+        self._binding_hotkeys.clear()
         if not self.settings.get("bindings_enabled", True):
-            print("🎯 Бинды выключены — регистрация пропущена")
             return
-        # ===== КОНЕЦ НОВОГО =====
-        
-        # Регистрируем бинды
-        bindings = self._get_current_bindings()
-        for binding in bindings:
+
+        numpad = {f"num {number}": scan for number, scan in enumerate((82, 79, 80, 81, 75, 76, 77, 71, 72, 73))}
+        for binding in self._get_current_bindings():
             key = binding.get("key", "").strip()
             text = binding.get("text", "").strip()
-            if not key or not text:
+            if not key or not text or key.replace(" ", "").lower() in {"ctrl+enter", "enter+ctrl"}:
                 continue
-            
-            # Преобразуем 'num X' в scan code (Numpad)
-            hotkey_name = key
-            if key.startswith("num "):
-                try:
-                    num = int(key.split()[1])
-                    numpad_scancodes = {
-                        0: 82, 1: 79, 2: 80, 3: 81, 4: 75,
-                        5: 76, 6: 77, 7: 71, 8: 72, 9: 73,
-                    }
-                    if num in numpad_scancodes:
-                        hotkey_name = numpad_scancodes[num]
-                except (ValueError, IndexError):
-                    pass
-            
             try:
-                keyboard.add_hotkey(
-                    hotkey_name,
-                    lambda t=text: self.root.after(0, lambda: self._play_binding(t))
-                )
-                print(f"✅ Бинд: {key} (код {hotkey_name}) → {text[:30]}")
-            except Exception as e:
-                print(f"❌ Ошибка бинда {key}: {e}")
-        """Регистрирует все хоткеи для биндов текущего языка"""
-        try:
-            keyboard.unhook_all_hotkeys()
-        except:
-            pass
-        
-        # Заново регистрируем Ctrl+Enter
-        try:
-            keyboard.add_hotkey('ctrl+enter',
-                                lambda: self.root.after(0, self._show_and_focus))
-        except Exception as e:
-            print(f"Ошибка регистрации Ctrl+Enter: {e}")
-        
-        # Регистрируем бинды
-        bindings = self._get_current_bindings()
-        for binding in bindings:
-            key = binding.get("key", "").strip()
-            text = binding.get("text", "").strip()
-            if not key or not text:
-                continue
-            
-            # Преобразуем 'num X' в scan code (Numpad)
-            hotkey_name = key
-            if key.startswith("num "):
-                try:
-                    num = int(key.split()[1])
-                    # Словарь scan codes для Numpad (из документации keyboard)
-                    numpad_scancodes = {
-                        0: 82,
-                        1: 79,
-                        2: 80,
-                        3: 81,
-                        4: 75,
-                        5: 76,
-                        6: 77,
-                        7: 71,
-                        8: 72,
-                        9: 73,
-                    }
-                    if num in numpad_scancodes:
-                        hotkey_name = numpad_scancodes[num]
-                except (ValueError, IndexError):
-                    pass
-            
-            try:
-                keyboard.add_hotkey(
-                    hotkey_name,
-                    lambda t=text: self.root.after(0, lambda: self._play_binding(t))
-                )
-                print(f"✅ Бинд: {key} (код {hotkey_name}) → {text[:30]}")
-            except Exception as e:
-                print(f"❌ Ошибка бинда {key}: {e}")
-    
+                hotkey = keyboard.add_hotkey(numpad.get(key, key),
+                                             lambda phrase=text: self.root.after(0, self._play_binding, phrase))
+                self._binding_hotkeys.append(hotkey)
+            except Exception as exc:
+                print(f"Ошибка бинда {key}: {exc}")
+
     def _toggle_bindings(self):
-        """Включает/выключает бинды"""
-        current = self.settings.get("bindings_enabled", True)
-        new_state = not current
-        self.settings["bindings_enabled"] = new_state
+        self.settings["bindings_enabled"] = not self.settings.get("bindings_enabled", True)
         self.settings_manager.save(self.settings)
-        
         self._update_bindings_button()
-        
-        if new_state:
-            # Включаем — перерегистрируем бинды
-            self._register_bindings()
-            print("🎯 Бинды ВКЛЮЧЕНЫ")
-        else:
-            # Выключаем — снимаем все хоткеи, кроме Ctrl+Enter
-            try:
-                keyboard.unhook_all_hotkeys()
-            except:
-                pass
-            try:
-                keyboard.add_hotkey('ctrl+enter',
-                                    lambda: self.root.after(0, self._show_and_focus))
-            except Exception as e:
-                print(f"Ошибка регистрации Ctrl+Enter: {e}")
-            print("🎯 Бинды ВЫКЛЮЧЕНЫ")
-    
+        self._register_bindings()
+
     def _update_bindings_button(self):
-        """Обновляет внешний вид кнопки биндов"""
         enabled = self.settings.get("bindings_enabled", True)
-        if enabled:
-            self.bindings_toggle_btn.config(
-                text="🎯 Бинды: ВКЛ",
-                bg="#51cf66", fg="black",
-                activebackground="#40a854"
-            )
-        else:
-            self.bindings_toggle_btn.config(
-                text="🎯 Бинды: ВЫКЛ",
-                bg="#666666", fg="#cccccc",
-                activebackground="#777777"
-            )
-    
+        self.bindings_toggle_btn.config(text=f"Бинды · {'вкл' if enabled else 'выкл'}",
+                                        style="Accent.TButton" if enabled else "TButton")
+
     def _play_binding(self, text):
-        """Проигрывает фразу из бинда"""
-        if self.is_playing:
+        if self.game_mode.chat_open:
             return
-        
-        device_id = self._get_selected_device_id()
-        if device_id is None:
-            print("Бинд: устройство вывода не выбрано")
-            return
-        
-        lang_display = self.language_var.get()
-        lang_code = self.engine.get_language_code(lang_display)
-        
-        if not self.engine.is_loaded(lang_code):
-            print(f"Бинд: модель {lang_display} не загружена")
-            return
-        
-        self.is_playing = True
-        self.root.after(0, lambda: self.speak_btn.config(state=tk.DISABLED))
-        
-        threading.Thread(
-            target=self._synthesize_and_play,
-            args=(text, device_id, lang_display),
-            daemon=True
-        ).start()
-    
+        error = self._request_speech(text)
+        if error and not self._speech_requests:
+            self.status_label.config(text=error)
+
     def _refresh_bindings_list(self):
         """Обновляет список биндов в интерфейсе (inline + автосохранение)"""
         # Очищаем список
@@ -1196,31 +823,31 @@ class TTS_App:
         bindings = self._get_current_bindings()
         
         # Заголовок таблицы
-        header_row = tk.Frame(self.bindings_container, bg="#2b2b2b")
+        header_row = tk.Frame(self.bindings_container, bg=CARD)
         header_row.pack(fill=tk.X, pady=(0, 5))
         
-        tk.Label(header_row, text="Клавиша", bg="#2b2b2b", fg="#4fc3f7",
-                 font=('Segoe UI', 9, 'bold'), width=14, anchor='w').pack(side=tk.LEFT, padx=5)
-        tk.Label(header_row, text="Фраза", bg="#2b2b2b", fg="#4fc3f7",
-                 font=('Segoe UI', 9, 'bold'), anchor='w').pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
-        tk.Label(header_row, text="", bg="#2b2b2b", width=4).pack(side=tk.RIGHT, padx=5)
+        tk.Label(header_row, text="Клавиша", bg=CARD, fg=ACCENT,
+                 font=(UI_FONT, 9, 'bold'), width=14, anchor='w').pack(side=tk.LEFT, padx=5)
+        tk.Label(header_row, text="Фраза", bg=CARD, fg=ACCENT,
+                 font=(UI_FONT, 9, 'bold'), anchor='w').pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+        tk.Label(header_row, text="", bg=CARD, width=4).pack(side=tk.RIGHT, padx=5)
         
         # Разделитель
-        tk.Frame(self.bindings_container, bg="#444444", height=1).pack(fill=tk.X, pady=(0, 5))
+        tk.Frame(self.bindings_container, bg=LINE, height=1).pack(fill=tk.X, pady=(0, 5))
         
         # Если биндов нет — показываем подсказку
         if not bindings:
             tk.Label(
                 self.bindings_container,
                 text="Пока нет биндов. Нажмите «+ Добавить бинд» ниже.",
-                bg="#2b2b2b", fg="#666",
-                font=('Segoe UI', 10), pady=20
+                bg=CARD, fg=MUTED,
+                font=(UI_FONT, 10), pady=20
             ).pack()
             return
         
         # Строки биндов с полями ввода
         for i, binding in enumerate(bindings):
-            row = tk.Frame(self.bindings_container, bg="#2b2b2b")
+            row = tk.Frame(self.bindings_container, bg=CARD)
             row.pack(fill=tk.X, pady=3)
             
             # ===== ПЕРЕМЕННЫЕ ДЛЯ ПОЛЕЙ =====
@@ -1265,8 +892,9 @@ class TTS_App:
             key_entry = tk.Entry(
                 row, textvariable=key_var,
                 font=('Consolas', 10),
-                bg="#1e1e1e", fg="#4fc3f7",
-                insertbackground="white",
+                bg=FIELD, fg=ACCENT,
+                insertbackground=ACCENT, selectbackground=HOVER, selectforeground=TEXT,
+                highlightthickness=1, highlightbackground=LINE, highlightcolor=ACCENT,
                 relief=tk.FLAT, width=14
             )
             key_entry.pack(side=tk.LEFT, padx=5, ipady=4)
@@ -1326,9 +954,10 @@ class TTS_App:
             # ===== ПОЛЕ ТЕКСТА =====
             text_entry = tk.Entry(
                 row, textvariable=text_var,
-                font=('Segoe UI', 10),
-                bg="#1e1e1e", fg="white",
-                insertbackground="white",
+                font=(UI_FONT, 10),
+                bg=FIELD, fg=TEXT,
+                insertbackground=ACCENT, selectbackground=HOVER, selectforeground=TEXT,
+                highlightthickness=1, highlightbackground=LINE, highlightcolor=ACCENT,
                 relief=tk.FLAT
             )
             text_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5, ipady=4)
@@ -1352,13 +981,8 @@ class TTS_App:
                         print(f"🗑 Удалён бинд: {removed.get('key')}")
                 return delete_binding
             
-            tk.Button(
-                row, text="🗑", bg="#2b2b2b", fg="#ef5350",
-                font=('Segoe UI', 10), relief=tk.FLAT, bd=0,
-                cursor='hand2', width=3,
-                activebackground="#3a3a3a",
-                command=make_delete_handler(i)
-            ).pack(side=tk.RIGHT, padx=2)
+            ttk.Button(row, text="Удалить", style="Danger.TButton",
+                       command=make_delete_handler(i)).pack(side=tk.RIGHT, padx=2)
     
     
     def _add_binding_inline(self):
@@ -1371,46 +995,27 @@ class TTS_App:
     
     # ===== Обработчики =====
     def _switch_tab(self, tab_name):
-        """Переключает между вкладками 'main', 'bindings' и 'settings'"""
-        # Скрываем все страницы
-        self.page_main.pack_forget()
-        self.page_bindings.pack_forget()
-        self.page_settings.pack_forget()
-        
-        # Сбрасываем подсветку всех кнопок
-        self.btn_tab_main.config(bg="#222222", fg="#888888")
-        self.btn_tab_bindings.config(bg="#222222", fg="#888888")
-        self.btn_tab_settings.config(bg="#222222", fg="#888888")
-        
-        # Показываем нужную
-        if tab_name == "main":
-            self.page_main.pack(fill=tk.BOTH, expand=True)
-            self.btn_tab_main.config(bg="#2b2b2b", fg="#ffffff")
-        elif tab_name == "bindings":
-            self.page_bindings.pack(fill=tk.BOTH, expand=True)
-            self.btn_tab_bindings.config(bg="#2b2b2b", fg="#ffffff")
-            # Обновляем список биндов при открытии вкладки
+        if tab_name not in self.pages:
+            tab_name = "main"
+        for name, page in self.pages.items():
+            active = name == tab_name
+            self.tabs[name].config(bg=CARD if active else HEADER, fg=ACCENT if active else MUTED,
+                                   highlightbackground=LINE if active else HEADER)
+            if not active:
+                page.pack_forget()
+        self.pages[tab_name].pack(fill=tk.BOTH, expand=True)
+        if tab_name == "bindings":
             self._refresh_bindings_list()
-            # Обновляем метку языка
-            if hasattr(self, 'bindings_lang_label'):
-                self.bindings_lang_label.config(text=f"Язык: {self.language_var.get()}")
-        else:
-            self.page_settings.pack(fill=tk.BOTH, expand=True)
-            self.btn_tab_settings.config(bg="#2b2b2b", fg="#ffffff")
-        
-        # Сохраняем выбор
+            self.bindings_lang_label.config(text=self.language_var.get())
         self.settings["current_tab"] = tab_name
         self.settings_manager.save(self.settings)
-    
+
     def _toggle_monitor_fields(self):
-        """Показывает/скрывает поля прослушивания в зависимости от галочки"""
         if self.monitor_enabled_var.get():
-            # Показываем поля (после чекбокса)
-            self.monitor_details.pack(fill=tk.X, pady=(0, 5))
+            self.monitor_details.grid()
         else:
-            # Скрываем поля
-            self.monitor_details.pack_forget()
-    
+            self.monitor_details.grid_remove()
+
     def _on_monitor_toggle(self):
         self._toggle_monitor_fields()
         self._save_settings()
@@ -1420,63 +1025,16 @@ class TTS_App:
     
     def _on_monitor_volume_change(self, value):
         # Обновляем число рядом со слайдером
-        self.monitor_volume_value_label.config(text=str(int(float(value))))
+        self.monitor_volume_value_label.config(text=f"Громкость · {int(float(value))}%")
         self._save_settings()
-    
-    def _handle_hotkeys(self, event):
-        if not (event.state & 0x4):
-            return
-        keycode = event.keycode
-        if keycode == 65:
-            self.text_entry.tag_add('sel', '1.0', 'end-1c')
-            self.text_entry.mark_set('insert', '1.0')
-            self.text_entry.see('insert')
-            return 'break'
-        elif keycode == 67:
-            try:
-                selected = self.text_entry.get('sel.first', 'sel.last')
-                self.root.clipboard_clear()
-                self.root.clipboard_append(selected)
-            except tk.TclError:
-                pass
-            return 'break'
-        elif keycode == 88:
-            try:
-                selected = self.text_entry.get('sel.first', 'sel.last')
-                self.root.clipboard_clear()
-                self.root.clipboard_append(selected)
-                self.text_entry.delete('sel.first', 'sel.last')
-            except tk.TclError:
-                pass
-            return 'break'
-        elif keycode == 86:
-            try:
-                text = self.root.clipboard_get()
-                self.text_entry.insert(tk.INSERT, text)
-            except tk.TclError:
-                pass
-            return 'break'
     
     def _apply_saved_settings(self):
         """Восстановление настроек"""
         # Язык
         saved_lang = self.settings.get("language", "Русский")
-        if saved_lang in self.engine.LANGUAGES:
-            self.language_var.set(saved_lang)
-        
-        # Обновляем список голосов
-        voices = self.engine.get_voices(self.language_var.get())
-        voice_names = list(voices.keys())
-        self.voice_combo['values'] = voice_names
-        
-        # Голос
-        saved_voice = self.settings.get("voice", "")
-        if saved_voice and saved_voice in voice_names:
-            self.voice_combo.set(saved_voice)
-            self.engine.current_speaker = voices[saved_voice]
-        elif voice_names:
-            self.voice_combo.set(voice_names[0])
-            self.engine.current_speaker = voices[voice_names[0]]
+        self.language_var.set(saved_lang if saved_lang in self.engine.LANGUAGES else "Русский")
+        self.model_var.set(self.engine.get_model_id(self.language_var.get()))
+        self._update_voices(preferred_name=self.settings.get("voice", ""))
         
         # Основное устройство
         saved_device = self.settings.get("device", "")
@@ -1505,6 +1063,7 @@ class TTS_App:
         # Регистрируем бинды после восстановления языка
         self._register_bindings()
         self._refresh_bindings_list()
+        self.bindings_lang_label.config(text=self.language_var.get())
     
     def _save_settings(self):
         self.settings["language"] = self.language_var.get()
@@ -1523,15 +1082,8 @@ class TTS_App:
             return
         
         lang_display = self.language_var.get()
-        lang_code = self.engine.get_language_code(lang_display)
-        
-        # Обновляем список голосов
-        voices = self.engine.get_voices(lang_display)
-        voice_names = list(voices.keys())
-        self.voice_combo['values'] = voice_names
-        if voice_names:
-            self.voice_combo.set(voice_names[0])
-            self.engine.current_speaker = voices[voice_names[0]]
+        self.model_var.set(self.engine.get_model_id(lang_display))
+        self._update_voices()
         
         self._save_settings()
         
@@ -1539,69 +1091,37 @@ class TTS_App:
         # Это делается ВСЕГДА, независимо от того, загружена модель или нет
         self.engine.current_language_display = lang_display
         self._register_bindings()
+        self.game_mode.language_changed()
         
         if hasattr(self, 'bindings_lang_label'):
-            self.bindings_lang_label.config(text=f"Язык: {lang_display}")
+            self.bindings_lang_label.config(text=lang_display)
         if self.settings.get("current_tab") == "bindings":
             self._refresh_bindings_list()
         
-        # Если модель уже загружена — не нужно ничего качать
-        if self.engine.is_loaded(lang_code):
-            self.status_label.config(text=f"✓ Модель {lang_display} уже загружена",
-                                     foreground='#66bb6a')
+        self._load_selected_model()
+
+    def _update_voices(self, preferred_name=None):
+        voices = self.engine.get_voices(self.language_var.get())
+        self.voice_combo.config(values=list(voices))
+        if preferred_name not in voices:
+            preferred_name = next(iter(voices))
+        self.voice_var.set(preferred_name)
+        self.engine.current_speaker = voices[preferred_name]
+
+    def _load_selected_model(self):
+        language, model_id = self.language_var.get(), self.model_var.get()
+        self.engine.current_language_display = language
+        if self.engine.is_loaded(model_id):
+            self._finish_model_load(model_id, None)
             return
-        
-        # Иначе — загружаем в фоне
         self.lang_loading = True
-        self.language_combo.config(state='disabled')
-        self.voice_combo.config(state='disabled')
-        self.progress.pack(pady=5)
+        for combo in (self.language_combo, self.voice_combo):
+            combo.config(state="disabled")
+        self.status_label.config(text=f"Загрузка {model_id}…", foreground=WARNING)
+        self.progress.pack(side=tk.RIGHT, padx=(12, 0))
         self.progress.start()
-        
-        threading.Thread(target=self._load_model_async,
-                        args=(lang_display,), daemon=True).start()
-        """Смена языка — обновляем голоса и загружаем модель"""
-        if self.lang_loading:
-            messagebox.showwarning("Подождите", "Модель ещё загружается...")
-            return
-        
-        lang_display = self.language_var.get()
-        lang_code = self.engine.get_language_code(lang_display)
-        
-        # Обновляем список голосов
-        voices = self.engine.get_voices(lang_display)
-        voice_names = list(voices.keys())
-        self.voice_combo['values'] = voice_names
-        if voice_names:
-            self.voice_combo.set(voice_names[0])
-            self.engine.current_speaker = voices[voice_names[0]]
-        
-        self._save_settings()
-        
-        # Если модель уже загружена — не нужно ничего качать
-        if self.engine.is_loaded(lang_code):
-            self.status_label.config(text=f"✓ Модель {lang_display} уже загружена",
-                                     foreground='#66bb6a')
-            self.engine.current_language_display = lang_display
-            return
-        
-        # Иначе — загружаем в фоне
-        self.lang_loading = True
-        self.language_combo.config(state='disabled')
-        self.voice_combo.config(state='disabled')
-        self.progress.pack(pady=5)
-        self.progress.start()
-        
-        threading.Thread(target=self._load_model_async,
-                        args=(lang_display,), daemon=True).start()
-        
-        # Перерегистрируем бинды для нового языка
-        self._register_bindings()
-        if hasattr(self, 'bindings_lang_label'):
-            self.bindings_lang_label.config(text=f"Язык: {lang_display}")
-        if self.settings.get("current_tab") == "bindings":
-            self._refresh_bindings_list()
-    
+        threading.Thread(target=self._load_model_async, args=(language, model_id), daemon=True).start()
+
     def _on_voice_change(self, event=None):
         voices = self.engine.get_voices(self.language_var.get())
         voice_name = self.voice_var.get()
@@ -1630,29 +1150,30 @@ class TTS_App:
         except:
             return None
     
-    def _load_model_async(self, language_display):
-        """Загрузка модели в отдельном потоке"""
-        def progress(msg):
-            self.root.after(0, lambda m=msg: self.status_label.config(text=f"Статус: {m}"))
-        
+    def _load_model_async(self, language_display, model_id):
+        error = None
         try:
-            self.engine.load_model(language_display, progress_callback=progress)
-            self.root.after(0, lambda: self.status_label.config(
-                text=f"✓ {language_display} готов", foreground='#66bb6a'))
-            self.root.after(0, lambda: self.progress.stop())
-            self.root.after(0, lambda: self.progress.pack_forget())
-        except Exception as e:
-            error_msg = str(e)
-            self.root.after(0, lambda msg=error_msg: messagebox.showerror(
-                "Ошибка", f"Не удалось загрузить модель:\n{msg}"))
-            self.root.after(0, lambda msg=error_msg: self.status_label.config(
-                text=f"Ошибка: {msg[:50]}...", foreground='red'))
-        finally:
-            self.lang_loading = False
-            self.root.after(0, lambda: self.language_combo.config(state='readonly'))
-            self.root.after(0, lambda: self.voice_combo.config(state='readonly'))
+            self.engine.load_model(language_display, model_id=model_id)
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        self._model_results.put((model_id, error))
+
+    def _finish_model_load(self, model_id, error):
+        self.lang_loading = False
+        self.progress.stop()
+        self.progress.pack_forget()
+        self.language_combo.config(state="readonly")
+        self.voice_combo.config(state="readonly")
+        if error is None:
+            self.status_label.config(text=f"✓ {model_id} готова", foreground=ACCENT)
+        else:
+            self.status_label.config(text=f"Ошибка загрузки {model_id}", foreground=DANGER)
+            self.root.after(0, lambda: messagebox.showerror(
+                "Модель Silero", f"Не удалось загрузить {model_id}.\n\n{error}", parent=self.root))
     
     def _on_enter(self, event):
+        if event.state & 0x4:
+            return "break"
         if event.state & 0x1:
             return
         self._speak()
@@ -1676,109 +1197,86 @@ class TTS_App:
         return "break"
     
     def _speak(self):
-        if self.is_playing:
+        if self._speech_requests:
             return
-        
         text = self.text_entry.get("1.0", tk.END).strip()
         if not text:
             return
-        
-        device_id = self._get_selected_device_id()
-        if device_id is None:
-            messagebox.showwarning("Внимание", "Выберите аудиоустройство")
-            return
-        
-        lang_display = self.language_var.get()
-        lang_code = self.engine.get_language_code(lang_display)
-        
-        if not self.engine.is_loaded(lang_code):
-            messagebox.showerror("Ошибка", f"Модель {lang_display} не загружена! Подождите...")
-            return
-        
-        self.is_playing = True
+        error = self._request_speech(text)
+        if error:
+            messagebox.showwarning("Озвучивание", error)
+        else:
+            self.text_entry.delete("1.0", tk.END)
+
+    def _request_speech(self, text, interrupt=False, *, enqueue=False):
+        device = self._get_selected_device_id()
+        if device is None:
+            return "Выберите аудиоустройство"
+        language = self.language_var.get()
+        model_id = self.model_var.get()
+        if not self.engine.is_loaded(model_id):
+            return f"Модель {model_id} ещё не загружена"
+        monitor = self._get_monitor_device_id() if self.monitor_enabled_var.get() else None
+        request = SpeechRequest(text, language, self.engine.current_speaker, device, monitor,
+                                self.monitor_volume_var.get() / 100, model_id=model_id)
+        if not self.playback.submit(request, interrupt, enqueue=enqueue):
+            return "Озвучивание уже идёт"
+        if interrupt:
+            self._speech_requests.clear()
+        if not self._speech_requests:
+            self.status_label.config(text="🔄 Генерация речи…", foreground=WARNING)
+        self._speech_requests.add(request)
         self.speak_btn.config(state=tk.DISABLED)
-        self.text_entry.delete("1.0", tk.END)
-        
-        threading.Thread(target=self._synthesize_and_play,
-                        args=(text, device_id, lang_display), daemon=True).start()
-    
-    def _synthesize_and_play(self, text, device_id, language_display):
+        return None
+
+    def _synthesize_speech(self, request):
+        language_code = self.engine.get_language_code(request.language)
+        if language_code == "ru":
+            text = add_emotion_tags(number_to_words(request.text), self.replacements, language="ru")
+        else:
+            replacements = self.replacements_en if language_code == "en" else None
+            text = add_emotion_tags(request.text, replacements, language=language_code)
+        return self.engine.synthesize(text, speaker=request.speaker, language_display=request.language,
+                                      model_id=request.model_id)
+
+    def _poll_playback(self):
         try:
-            self.root.after(0, lambda: self.status_label.config(text="🔄 Генерация речи..."))
-            
-            lang_code = self.engine.get_language_code(language_display)
-            
-            # Обрабатываем текст в зависимости от языка
-            if lang_code == "ru":
-                text_processed = number_to_words(text)
-                text_processed = add_emotion_tags(
-                    text_processed,
-                    self.replacements,
-                    language="ru"
-                )
+            model_result = self._model_results.get_nowait()
+        except Empty:
+            pass
+        else:
+            self._finish_model_load(*model_result)
+        for request, status, error in self.playback.drain():
+            if request not in self._speech_requests:
+                continue
+            if status == "generating":
+                self.status_label.config(text="🔄 Генерация речи…", foreground=WARNING)
+                continue
+            if status == "playing":
+                self.status_label.config(text="🔊 Воспроизведение…")
+                continue
+            self._speech_requests.remove(request)
+            if self._speech_requests:
+                continue
+            self.speak_btn.config(state=tk.NORMAL)
+            if error:
+                self.status_label.config(text=f"Ошибка: {error}", foreground=DANGER)
             else:
-                # Для других языков — только замены из файла + точка
-                text_processed = add_emotion_tags(
-                    text,
-                    self.replacements_en if lang_code == "en" else None,
-                    language=lang_code
-                )
-            
-            audio = self.engine.synthesize(
-                text_processed,
-                speaker=self.engine.current_speaker,
-                language_display=language_display
-            )
-            
-            self.root.after(0, lambda: self.status_label.config(text="🔊 Воспроизведение..."))
-            
-            monitor_enabled = self.monitor_enabled_var.get()
-            
-            if monitor_enabled:
-                monitor_device_id = self._get_monitor_device_id()
-                monitor_volume = self.monitor_volume_var.get() / 100.0
-                monitor_audio = audio * monitor_volume
-                
-                def play_main():
-                    sd.play(audio, samplerate=self.engine.sample_rate, device=device_id)
-                    sd.wait()
-                
-                def play_monitor():
-                    sd.play(monitor_audio, samplerate=self.engine.sample_rate, device=monitor_device_id)
-                    sd.wait()
-                
-                t1 = threading.Thread(target=play_main, daemon=True)
-                t2 = threading.Thread(target=play_monitor, daemon=True)
-                t1.start()
-                t2.start()
-                t1.join()
-                t2.join()
-            else:
-                sd.play(audio, samplerate=self.engine.sample_rate, device=device_id)
-                sd.wait()
-            
-            self.root.after(0, lambda: self.status_label.config(text="✓ Готово", foreground='#66bb6a'))
-        except Exception as e:
-            error_msg = str(e)
-            self.root.after(0, lambda msg=error_msg: messagebox.showerror("Ошибка", msg))
-            self.root.after(0, lambda msg=error_msg: self.status_label.config(
-                text=f"Ошибка: {msg[:30]}...", foreground='red'))
-        finally:
-            self.is_playing = False
-            self.root.after(0, lambda: self.speak_btn.config(state=tk.NORMAL))
-    
+                self.status_label.config(text="✓ Готово", foreground=ACCENT)
+        self._playback_timer = self.root.after(25, self._poll_playback)
+
     def _stop(self):
-        sd.stop()
-        self.is_playing = False
+        self.playback.stop()
+        self._speech_requests.clear()
         self.speak_btn.config(state=tk.NORMAL)
-        self.status_label.config(text="⏹ Остановлено", foreground='yellow')
-    
+        self.status_label.config(text="⏹ Остановлено", foreground=WARNING)
+
     def _on_closing(self):
         self._save_settings()
-        try:
-            keyboard.unhook_all_hotkeys()
-        except:
-            pass
+        self.game_mode.close()
+        self.root.after_cancel(self._playback_timer)
+        self.playback.close()
+        keyboard.unhook_all_hotkeys()
         self.root.destroy()
 
 
